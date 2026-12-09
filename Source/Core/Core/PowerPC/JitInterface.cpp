@@ -215,6 +215,11 @@ bool JitInterface::HasCompiledCode(u32 physical_address, u32 length) const
   return m_jit && m_jit->GetBlockCache()->HasCode(physical_address, length);
 }
 
+bool JitInterface::MayHaveCompiledCodeInPageRange(u32 physical_address, u32 length) const
+{
+  return m_jit && m_jit->GetBlockCache()->MayHaveCodeInPageRange(physical_address, length);
+}
+
 u64 JitInterface::CodeGeneration()
 {
   return JitBaseBlockCache::CodeGeneration();

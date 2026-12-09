@@ -56,9 +56,19 @@ u32 UndoLog::NextMark() const
 
 u64 UndoLog::Open()
 {
-  m_logs.push_back(Log{m_next_id++, {}});
-  // Recording runs in a fault handler and should not allocate.
-  m_logs.back().entries.reserve(std::max<std::size_t>(1024, m_page_count / 8));
+  std::vector<Entry> entries;
+  if (!m_free_entry_vecs.empty())
+  {
+    entries = std::move(m_free_entry_vecs.back());
+    m_free_entry_vecs.pop_back();
+    entries.clear();
+  }
+  else
+  {
+    // Recording runs in a fault handler and should not allocate.
+    entries.reserve(std::max<std::size_t>(1024, m_page_count / 8));
+  }
+  m_logs.push_back(Log{m_next_id++, std::move(entries)});
   return m_logs.back().id;
 }
 
@@ -96,9 +106,7 @@ std::size_t UndoLog::RecordGranules(std::size_t page, const u8* contents, const 
       return 0;
     CopyGranules(entry.data, contents, missing);
     entry.held.Add(missing);
-    std::size_t count = 0;
-    missing.ForEach([&](std::size_t) { ++count; });
-    return count;
+    return missing.Count();
   }
   u8* const data = TakeBuffer();
   CopyGranules(data, contents, which);
@@ -106,9 +114,7 @@ std::size_t UndoLog::RecordGranules(std::size_t page, const u8* contents, const 
   m_recorded_entry[page] = static_cast<u32>(newest.entries.size());
   newest.entries.push_back(Entry{static_cast<u32>(page), data, which});
   ++m_pages_held;
-  std::size_t count = 0;
-  which.ForEach([&](std::size_t) { ++count; });
-  return count;
+  return which.Count();
 }
 
 std::vector<u32> UndoLog::NewestPages() const
@@ -130,6 +136,7 @@ bool UndoLog::RewindTo(u64 id)
   while (m_logs.back().id != id)
   {
     FreeEntries(&m_logs.back());
+    m_free_entry_vecs.push_back(std::move(m_logs.back().entries));
     m_logs.pop_back();
   }
   // Pages from the dropped logs carry ids that no longer match the newest. Reset the emptied log's
@@ -148,6 +155,7 @@ void UndoLog::Drop(u64 id)
   if (log == m_logs.begin())
   {
     FreeEntries(&*log);
+    m_free_entry_vecs.push_back(std::move(log->entries));
     m_logs.pop_front();
     return;
   }
@@ -181,6 +189,7 @@ void UndoLog::Drop(u64 id)
     }
   }
   log->entries.clear();
+  m_free_entry_vecs.push_back(std::move(log->entries));
   const bool was_newest = std::next(log) == m_logs.end();
   m_logs.erase(log);
   if (was_newest)

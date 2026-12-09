@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <deque>
 #include <memory>
@@ -74,6 +75,13 @@ public:
       }
       return false;
     }
+    std::size_t Count() const
+    {
+      std::size_t n = 0;
+      for (const u64 w : words)
+        n += static_cast<std::size_t>(std::popcount(w));
+      return n;
+    }
     bool operator==(const Granules& o) const { return words == o.words; }
     // Calls f(i) for each granule in the set, in order.
     template <typename F>
@@ -82,20 +90,8 @@ public:
       for (std::size_t i = 0; i < words.size(); ++i)
       {
         for (u64 w = words[i]; w != 0; w &= w - 1)
-          f(i * 64 + static_cast<std::size_t>(CountTrailingZeros(w)));
+          f(i * 64 + static_cast<std::size_t>(std::countr_zero(w)));
       }
-    }
-
-  private:
-    static int CountTrailingZeros(u64 w)
-    {
-      int n = 0;
-      while (!(w & 1))
-      {
-        w >>= 1;
-        ++n;
-      }
-      return n;
     }
   };
 
@@ -211,6 +207,7 @@ private:
   std::size_t m_granules;
   Granules m_all;
   std::deque<Log> m_logs;
+  std::vector<std::vector<Entry>> m_free_entry_vecs;
   u64 m_next_id = 1;
   // Per page: the id of the newest log that recorded it, and its entry's index there.
   std::vector<u64> m_recorded_in;

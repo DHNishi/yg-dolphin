@@ -102,6 +102,12 @@ public:
     return v;
   }
 
+  bool EqualsCStr(u32 addr, const char* expected, u32 len) const
+  {
+    const u8* p = Ptr(addr, len + 1);
+    return p && p[len] == 0 && std::memcmp(p, expected, len) == 0;
+  }
+
   std::optional<std::string> CStr(u32 addr, u32 max_len = 64) const
   {
     std::string out;
@@ -266,14 +272,6 @@ std::optional<RegionSetSpec> LoadRegionSetSpec()
   return s_cached;
 }
 
-std::string CurrentSceneName(const GuestReader& g)
-{
-  const auto mgr = g.Ptr32(Addr::SCENE_MANAGER_PTR);
-  const auto scene = mgr ? g.Ptr32(*mgr + 4) : std::nullopt;
-  const auto name_ptr = scene ? g.Ptr32(*scene) : std::nullopt;
-  return name_ptr ? g.CStr(*name_ptr, 32).value_or("") : std::string{};
-}
-
 std::vector<HeapInfo> ReadHeapTable(const GuestReader& g)
 {
   std::vector<HeapInfo> out;
@@ -422,19 +420,27 @@ u32 CurrentMeleeGameFrame(Core::System& system)
 bool IsInMeleeGameplay(Core::System& system, u32 min_game_frame)
 {
   const GuestReader g(system.GetMemory());
-  if (CurrentSceneName(g) != "scMelee")
+  const auto mgr = g.Ptr32(Addr::SCENE_MANAGER_PTR);
+  const auto scene = mgr ? g.Ptr32(*mgr + 4) : std::nullopt;
+  const auto name_ptr = scene ? g.Ptr32(*scene) : std::nullopt;
+  if (!name_ptr || !g.EqualsCStr(*name_ptr, "scMelee", 7))
     return false;
   if (g.U32(Addr::GAME_FRAME + 4).value_or(0) < min_game_frame)
     return false;
-  // Require at least Fighter1Instance and Stage heaps to be present.
-  const auto heaps = ReadHeapTable(g);
+  // Require at least Fighter1Instance and StageInstance heaps to be present (zero allocations).
   bool has_fighter = false;
   bool has_stage = false;
-  for (const auto& h : heaps)
+  for (u32 i = 1; i < Addr::HEAP_INFO_COUNT && !(has_fighter && has_stage); ++i)
   {
-    if (h.name == "Fighter1Instance")
+    const u32 entry = Addr::HEAP_INFOS + 16 * i;
+    const auto np = g.U32(entry);
+    const auto pool = g.U32(entry + 4);
+    const auto size = g.U32(entry + 8);
+    if (!np || !pool || !size || *size == 0 || !IsMemAddr(*np) || !IsMemAddr(*pool, *size))
+      continue;
+    if (!has_fighter && g.EqualsCStr(*np, "Fighter1Instance", 16))
       has_fighter = true;
-    else if (h.name == "StageInstance")
+    else if (!has_stage && g.EqualsCStr(*np, "StageInstance", 13))
       has_stage = true;
   }
   return has_fighter && has_stage;

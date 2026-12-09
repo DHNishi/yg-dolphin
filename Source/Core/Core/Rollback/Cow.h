@@ -86,9 +86,16 @@ bool Has(u64 id);
 // not held.
 using ChangedBlock =
     std::function<void(u32 physical_address, u32 length, const u8* live, const u8* saved)>;
+// Optional filter for Restore: when set, only pages where report_page(physical_page_address) is
+// true invoke `changed`; other pages are restored directly without per-granule callbacks.
+using ReportPageFilter = std::function<bool(u32 physical_page_address)>;
 // `alongside`, if set, runs once during the restore, on a helper thread when one is free; it must
 // not touch tracked RAM (the L1 cache, for one). It runs even when the restore fails.
-bool Restore(u64 id, const ChangedBlock& changed, const std::function<void()>& alongside = {});
+// When `live_unchanged_since_snapshot` is true, the caller guarantees no guest/host writes landed
+// after the most recent Snapshot(), allowing Restore to skip scanning untouched hot pages.
+bool Restore(u64 id, const ChangedBlock& changed, const std::function<void()>& alongside = {},
+             const ReportPageFilter& report_page = {},
+             bool live_unchanged_since_snapshot = false);
 // Forgets snapshot `id`; its saved pages merge into the next older snapshot's log. While a worker
 // checksum hashes `id`, the drop waits until it ends.
 void Drop(u64 id);

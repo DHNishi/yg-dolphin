@@ -57,6 +57,7 @@
 #include "Core/Rollback/SessionPort.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#include "VideoCommon/Fifo.h"
 #include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/LocalInput.h"
@@ -71,6 +72,8 @@ std::atomic<bool> s_resimulating{false};
 std::atomic<bool> s_resim_intermediate{false};
 // Whether the frame now running is rendered, for the overlay's frame meter. CPU thread only.
 bool s_frame_shown = true;
+// True after Cow::Snapshot() succeeds until guest execution or boundary writes resume. CPU thread.
+bool s_live_clean_since_save = false;
 // Emulated ticks and host time when the frame now running began (after any load at its boundary),
 // ticks 0 if unknown; how long the game held the shown frame that just ended (Events::GameHeldMs),
 // and the fraction of a frame held over to the next hold. CPU thread only.
@@ -381,6 +384,7 @@ void SnapshotRing::Reset(Core::System& system)
   Cow::Disarm(this);
   m_cow.reset();
   m_gameplay_mode = false;
+  s_live_clean_since_save = false;
   m_next = 0;
   // A worker checksum still running is abandoned with the snapshots; a later session's frame of
   // the same number must not take its result.
@@ -471,6 +475,7 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     slot->cow_id = Cow::Snapshot();
     if (slot->cow_id != 0)
     {
+      s_live_clean_since_save = true;
       if (Diag::SnapTime())
         Diag::AddCowSave(ms(t0, t1), ms(t1, std::chrono::steady_clock::now()));
       slot->frame = frame;
@@ -505,11 +510,13 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     slot->cow_id = Cow::Snapshot();
   if (slot->cow_id != 0)
   {
+    s_live_clean_since_save = true;
     if (Diag::SnapTime())
       Diag::AddCowSave(ms(t0, t1), ms(t1, std::chrono::steady_clock::now()));
   }
   else
   {
+    s_live_clean_since_save = false;
     Diag::CopyRam(&slot->mem1, memory.GetRAM(), memory.GetRamSize());
     const auto t2 = std::chrono::steady_clock::now();
     if (memory.GetEXRAM())
@@ -567,27 +574,54 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   std::vector<u32> changed_blocks;  // 4 KB, by physical address
   if (slot->cow_id != 0)
   {
+    const bool keep_by_code = code.Possible() && rule == KeepRule::AllButChangedCode;
+    const u32 cow_page_size = static_cast<u32>(Cow::PageSize());
+    const bool live_clean =
+        s_live_clean_since_save &&
+        (slot->gameplay_only || !system.IsDualCoreMode() || !system.GetFifo().DualCoreNG());
+    Cow::ChangedBlock on_changed;
+    Cow::ReportPageFilter report_page;
+    if (keep_by_code)
+    {
+      if (!slot->gameplay_only)
+      {
+        on_changed = [&](u32 physical, u32 length, const u8* live, const u8* saved) {
+          code.Compare(physical, live, saved, length);
+        };
+        report_page = [&jit, cow_page_size](u32 physical_page) {
+          return jit.MayHaveCompiledCodeInPageRange(physical_page, cow_page_size);
+        };
+      }
+    }
+    else
+    {
+      on_changed = [&](u32 physical, u32 length, const u8* live, const u8* saved) {
+        code.Compare(physical, live, saved, length);
+        const u32 block = physical & ~static_cast<u32>(RESTORE_PAGE - 1);
+        if (changed_blocks.empty() || changed_blocks.back() != block)
+          changed_blocks.push_back(block);
+      };
+    }
+    std::function<void()> alongside;
+    if (!slot->gameplay_only)
+    {
+      alongside = [&] {
+        std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
+      };
+    }
     // The undo logs of this snapshot and every newer one list exactly the pages written since.
-    if (!Cow::Restore(
-            slot->cow_id,
-            [&](u32 physical, u32 length, const u8* live, const u8* saved) {
-              code.Compare(physical, live, saved, length);
-              const u32 block = physical & ~static_cast<u32>(RESTORE_PAGE - 1);
-              if (changed_blocks.empty() || changed_blocks.back() != block)
-                changed_blocks.push_back(block);
-            },
-            [&] {
-              if (!slot->gameplay_only)
-                std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
-            }))
+    if (!Cow::Restore(slot->cow_id, on_changed, alongside, report_page, live_clean))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
       return false;
     }
-    // Granules of one page can come in more than one run.
-    std::sort(changed_blocks.begin(), changed_blocks.end());
-    changed_blocks.erase(std::unique(changed_blocks.begin(), changed_blocks.end()),
-                         changed_blocks.end());
+    if (!changed_blocks.empty())
+    {
+      // Granules of one page can come in more than one run.
+      std::sort(changed_blocks.begin(), changed_blocks.end());
+      changed_blocks.erase(std::unique(changed_blocks.begin(), changed_blocks.end()),
+                           changed_blocks.end());
+    }
   }
   else
   {
@@ -879,6 +913,7 @@ int LastFrameHeldFrames()
 void OnFrameBoundary(const Core::CPUThreadGuard& guard)
 {
   HostFloatScope host_float(guard.GetSystem().GetPPCState());
+  s_live_clean_since_save = false;
   // Restore any g_gfSceneRoot draw/copy bits suppressed for the previous re-run pass before any
   // snapshot save or load sees them.
   GuestRenderSkip::Restore(guard.GetSystem());
@@ -1046,5 +1081,6 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     Orca::Activity::OnBoundary(!IsResimulating());
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();
   s_frame_start_wall = std::chrono::steady_clock::now();
+  s_live_clean_since_save = false;
 }
 }  // namespace Rollback
