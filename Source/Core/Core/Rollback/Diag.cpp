@@ -231,6 +231,9 @@ void OnFirstPassBoundary(Core::System& system, int frame)
 void LogSummary()
 {
   Rollback::FlushGameplayTrace();
+  if (const u64 skipped = Rollback::GuestRenderSkip::SkippedPasses(); skipped > 0)
+    NOTICE_LOG_FMT(ROLLBACK, "Diag GuestRenderSkip: {} skipped re-run passes (mode {})", skipped,
+                   Rollback::GuestRenderSkip::Mode());
   if (!s_frames.ms.empty())
   {
     const auto& v = s_frames.ms;

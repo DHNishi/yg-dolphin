@@ -39,6 +39,9 @@ bool InSnapshotDoState();
 // True while frames are re-run after a load: host rendering is skipped and their audio dropped.
 bool IsResimulating();
 void SetResimulating(bool resimulating);
+// True when another re-run pass follows this re-run (so this frame's picture is never shown).
+bool IsResimIntermediate();
+void SetResimIntermediate(bool intermediate);
 
 // Holds InSnapshotDoState() true for its lifetime.
 class SnapshotScope
