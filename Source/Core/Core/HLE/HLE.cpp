@@ -19,6 +19,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Rollback/GameplayRegions.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -29,7 +30,7 @@ namespace HLE
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 24> os_patches{{
+constexpr std::array<Hook, 25> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -65,6 +66,7 @@ constexpr std::array<Hook, 24> os_patches{{
 
     // Orca rollback: once per game frame, at the address the game's profile names (Core/Rollback)
     {"OrcaFrameBoundary",            HLE_Misc::OrcaFrameBoundary,           HookType::Start,   HookFlag::Fixed},
+    {"OrcaPadThreadUpdated",         HLE_Misc::OrcaPadThreadUpdated,        HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -124,6 +126,11 @@ void PatchFixedFunctions(Core::System& system)
       Patch(system, hook, "OrcaFrameBoundary");
       NOTICE_LOG_FMT(ROLLBACK, "{}: frame boundary hook at {:08x}{}", profile->game_id, hook,
                      word == profile->frame_hook_word ? "" : " (live once the game is loaded)");
+      if (Rollback::DirectPads::Enabled() && hook == 0x80017504u)
+      {
+        Patch(system, 0x8002ba84u, "OrcaPadThreadUpdated");
+        NOTICE_LOG_FMT(ROLLBACK, "{}: direct pad-thread hook at 8002ba84", profile->game_id);
+      }
     }
     else
     {

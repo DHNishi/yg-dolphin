@@ -234,6 +234,8 @@ void LogSummary()
   if (const u64 skipped = Rollback::GuestRenderSkip::SkippedPasses(); skipped > 0)
     NOTICE_LOG_FMT(ROLLBACK, "Diag GuestRenderSkip: {} skipped re-run passes (mode {})", skipped,
                    Rollback::GuestRenderSkip::Mode());
+  if (const u64 dp = Rollback::DirectPads::InjectedFrames(); dp > 0)
+    NOTICE_LOG_FMT(ROLLBACK, "Diag DirectPads: {} injected frames", dp);
   if (!s_frames.ms.empty())
   {
     const auto& v = s_frames.ms;

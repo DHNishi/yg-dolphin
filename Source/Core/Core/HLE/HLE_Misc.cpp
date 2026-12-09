@@ -3,6 +3,7 @@
 
 #include "Core/HLE/HLE_Misc.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/GameplayRegions.h"
 #include "Core/Rollback/Rollback.h"
 
 #include "Common/CommonTypes.h"
@@ -88,5 +89,10 @@ void GeckoReturnTrampoline(const Core::CPUThreadGuard& guard)
 void OrcaFrameBoundary(const Core::CPUThreadGuard& guard)
 {
   Rollback::OnFrameBoundary(guard);
+}
+
+void OrcaPadThreadUpdated(const Core::CPUThreadGuard& guard)
+{
+  Rollback::DirectPads::OnPadThreadUpdated(guard.GetSystem());
 }
 }  // namespace HLE_Misc

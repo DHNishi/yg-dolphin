@@ -1048,6 +1048,26 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   if (Orca::SessionActive())
     guard.GetSystem().GetSerialInterface().RelatchInputs();
 
+  if (DirectPads::Enabled())
+  {
+    if (IsInMeleeGameplay(guard.GetSystem(), 1))
+    {
+      std::array<GCPadStatus, 4> pads{};
+      for (int p = 0; p < 4; ++p)
+      {
+        if (const auto ov = InputOverride(p))
+          pads[p] = *ov;
+        else
+          pads[p] = Orca::Net::DecodePad(Orca::Net::Pad{});
+      }
+      DirectPads::ApplyAtLoopTop(guard.GetSystem(), pads);
+    }
+    else
+    {
+      DirectPads::Clear();
+    }
+  }
+
   // Presentation diagnostics include menus, loads and transitions without match warm-up.
   if (Orca::SessionActive() && Orca::Perf::Measuring() && !IsResimulating())
     Orca::Perf::NotePaceScene(guard);

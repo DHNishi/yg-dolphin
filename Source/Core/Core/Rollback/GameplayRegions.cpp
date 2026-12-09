@@ -679,4 +679,158 @@ u64 SkippedPasses()
   return s_passes;
 }
 }  // namespace GuestRenderSkip
+
+namespace DirectPads
+{
+namespace
+{
+constexpr u32 PAD_SYSTEM_PTR = 0x805A0040u;  // gfPadSystem* (0x805BACC0)
+constexpr u32 PAD_STATUS = 0x805BAD00u;      // gfPadStatus[8], stride 0x40
+constexpr u32 PAD_STRIDE = 0x40u;
+constexpr u32 WII_PADS = 4u;
+constexpr u32 PAD_ERROR_OFF = 0x38u;
+constexpr u32 PAD_TYPE_OFF = 0x3Fu;
+constexpr u32 PAD_CONFIG = 0x805B7480u;
+constexpr u8 PAD_ACTION_SHIELD = 3u;
+constexpr u8 LIGHT_PRESS_THRESHOLD = 45u;
+
+bool s_active = false;
+std::array<u8, 4 * PAD_STRIDE> s_slots{};
+u64 s_injected = 0;
+
+s8 ClampS8(s8 var, s8 org)
+{
+  if (org > 0)
+  {
+    const s8 min = static_cast<s8>(-128 + org);
+    if (var < min)
+      var = min;
+  }
+  else if (org < 0)
+  {
+    const s8 max = static_cast<s8>(127 + org);
+    if (var > max)
+      var = max;
+  }
+  return static_cast<s8>(var - org);
+}
+
+u8 ClampU8(u8 var, u8 org)
+{
+  if (var < org)
+    var = org;
+  return static_cast<u8>(var - org);
+}
+
+u16 LightPressesForPort(const Memory::MemoryManager& mem, int port)
+{
+  constexpr u32 HOOK_L = 0x80029700u;
+  constexpr u32 HOOK_R = 0x80029708u;
+  const GuestReader g(const_cast<Memory::MemoryManager&>(mem));
+  const u8* layout = g.Ptr(PAD_CONFIG + static_cast<u32>(port) * 0xCu, 2);
+  if (!layout)
+    return 0;
+  const auto hooked = [&g](u32 at) {
+    const auto op = g.U32(at);
+    return op && (*op >> 26) == 18u;
+  };
+  u16 light = 0;
+  if (layout[0] != PAD_ACTION_SHIELD && hooked(HOOK_L))
+    light |= PAD_TRIGGER_L;
+  if (layout[1] != PAD_ACTION_SHIELD && hooked(HOOK_R))
+    light |= PAD_TRIGGER_R;
+  return light;
+}
+
+void WriteAllSlots(Memory::MemoryManager& mem)
+{
+  static const std::array<u8, PAD_STRIDE> empty_wii = [] {
+    std::array<u8, PAD_STRIDE> pad{};
+    pad[PAD_ERROR_OFF] = 0xFFu;
+    pad[PAD_TYPE_OFF] = 2u;
+    return pad;
+  }();
+  for (u32 port = 0; port < 4; ++port)
+  {
+    const u32 gc_addr = PAD_STATUS + port * PAD_STRIDE;
+    const u32 wii_addr = PAD_STATUS + (WII_PADS + port) * PAD_STRIDE;
+    mem.CopyToEmu(gc_addr, s_slots.data() + port * PAD_STRIDE, PAD_STRIDE);
+    mem.CopyToEmu(wii_addr, empty_wii.data(), PAD_STRIDE);
+  }
+}
+}  // namespace
+
+bool Enabled()
+{
+  static const bool on = [] {
+    const char* v = std::getenv("YG_DIRECT_PADS");
+    return v && v[0] == '1';
+  }();
+  return on;
+}
+
+void HostDecodePadSlot(const GCPadStatus& st, u16 light, u8* pad)
+{
+  std::memset(pad, 0, PAD_STRIDE);
+  const u16 buttons = st.button & 0x1F7Fu;
+  pad[2] = static_cast<u8>(buttons >> 8);
+  pad[3] = static_cast<u8>(buttons);
+  pad[6] = pad[2];
+  pad[7] = pad[3];
+  pad[0x30] = static_cast<u8>(ClampS8(static_cast<s8>(st.stickX - 128), 0));
+  pad[0x31] = static_cast<u8>(ClampS8(static_cast<s8>(st.stickY - 128), 0));
+  pad[0x32] = static_cast<u8>(ClampS8(static_cast<s8>(st.substickX - 128), 0));
+  pad[0x33] = static_cast<u8>(ClampS8(static_cast<s8>(st.substickY - 128), 0));
+  pad[0x34] = ClampU8(st.triggerLeft, 0);
+  pad[0x35] = ClampU8(st.triggerRight, 0);
+  if (st.isConnected)
+  {
+    if ((light & PAD_TRIGGER_L) && pad[0x34] >= LIGHT_PRESS_THRESHOLD)
+      pad[3] |= PAD_TRIGGER_L;
+    if ((light & PAD_TRIGGER_R) && pad[0x35] >= LIGHT_PRESS_THRESHOLD)
+      pad[3] |= PAD_TRIGGER_R;
+    pad[7] = pad[3];
+  }
+  pad[PAD_ERROR_OFF] = st.isConnected ? 0u : 0xFFu;
+}
+
+void ApplyAtLoopTop(Core::System& system, const std::array<GCPadStatus, 4>& pads)
+{
+  auto& mem = system.GetMemory();
+  for (int port = 0; port < 4; ++port)
+  {
+    const u16 light = LightPressesForPort(mem, port);
+    HostDecodePadSlot(pads[port], light, s_slots.data() + port * PAD_STRIDE);
+  }
+  s_active = true;
+  WriteAllSlots(mem);
+  const GuestReader g(mem);
+  if (const auto pad_sys = g.Ptr32(PAD_SYSTEM_PTR))
+  {
+    if (const u8* f = g.Ptr(*pad_sys + 0x34u, 1); f && (*f & 0x08u))
+    {
+      const u8 cleared = static_cast<u8>(*f & ~0x08u);
+      mem.CopyToEmu(*pad_sys + 0x34u, &cleared, 1);
+    }
+  }
+  ++s_injected;
+}
+
+void OnPadThreadUpdated(Core::System& system)
+{
+  if (!s_active)
+    return;
+  WriteAllSlots(system.GetMemory());
+}
+
+void Clear()
+{
+  s_active = false;
+}
+
+u64 InjectedFrames()
+{
+  return s_injected;
+}
+}  // namespace DirectPads
 }  // namespace Rollback
