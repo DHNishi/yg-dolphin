@@ -4,8 +4,10 @@
 #include "Core/Rollback/Rollback.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -48,6 +50,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Cow.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/GameplayRegions.h"
 #include "Core/Rollback/Harness.h"
 #include "Core/Rollback/InputGate.h"
 #include "Core/Rollback/OnlineMatch.h"
@@ -165,7 +168,42 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
   IOS::HLE::EmulationKernel* ios = system.GetIOS();
   return ios ? static_cast<IOS::HLE::FS::HostFileSystem*>(ios->GetFS().get()) : nullptr;
 }
+
+constexpr std::array<u32, 18> kGameplaySPRs{
+    SPR_LR,        SPR_CTR,       SPR_DSISR,     SPR_DAR,       SPR_SRR0,      SPR_SRR0 + 1,
+    SPR_SPRG0,     SPR_SPRG0 + 1, SPR_SPRG0 + 2, SPR_SPRG0 + 3, SPR_GQR0,      SPR_GQR0 + 1,
+    SPR_GQR0 + 2,  SPR_GQR0 + 3,  SPR_GQR0 + 4,  SPR_GQR0 + 5,  SPR_GQR0 + 6,  SPR_GQR0 + 7,
+};
+
+struct GameplayTraceWriter
+{
+  const char* path = std::getenv("YG_GPTRACE");
+  std::vector<std::pair<u32, u64>> rows;
+  void Flush()
+  {
+    if (!path || !*path || rows.empty())
+      return;
+    if (FILE* f = std::fopen(path, "w"))
+    {
+      for (const auto& [gf, h] : rows)
+        std::fprintf(f, "%u %016llx\n", gf, static_cast<unsigned long long>(h));
+      std::fclose(f);
+    }
+  }
+  ~GameplayTraceWriter() { Flush(); }
+};
+
+GameplayTraceWriter& GameplayTrace()
+{
+  static GameplayTraceWriter writer;
+  return writer;
+}
 }  // namespace
+
+void FlushGameplayTrace()
+{
+  GameplayTrace().Flush();
+}
 
 void CodeKeepCheck::Compare(u32 physical, const u8* live, const u8* saved, u32 length)
 {
@@ -327,9 +365,11 @@ void SnapshotRing::Reset(Core::System& system)
   {
     slot.frame = -1;
     slot.cow_id = 0;
+    slot.gameplay_only = false;
   }
   Cow::Disarm(this);
   m_cow.reset();
+  m_gameplay_mode = false;
   m_next = 0;
   // A worker checksum still running is abandoned with the snapshots; a later session's frame of
   // the same number must not take its result.
@@ -341,6 +381,48 @@ void SnapshotRing::Reset(Core::System& system)
 
 bool SnapshotRing::Save(Core::System& system, s64 frame)
 {
+  bool armed_now;
+  const bool cow = UseCow(system, &armed_now);
+
+  // Transition cleanly into or out of gameplay-only CoW mode on scMelee boundaries.
+  if (cow && GameplayOnlyEnabled())
+  {
+    const bool want_gameplay = IsInMeleeGameplay(system, 30);
+    if (want_gameplay && !m_gameplay_mode)
+    {
+      if (const auto resolved = ResolveGameplayRegions(system);
+          resolved && Cow::SetTrackedRegions(this, resolved->include))
+      {
+        for (Slot& s : m_slots)
+        {
+          s.frame = -1;
+          s.cow_id = 0;
+          s.gameplay_only = false;
+        }
+        m_next = 0;
+        m_gameplay_mode = true;
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Rollback: entered gameplay-only CoW mode ({}, {:.2f} MiB, {} ranges) at "
+                       "frame {}",
+                       resolved->name, static_cast<double>(resolved->total_bytes) / (1024.0 * 1024.0),
+                       resolved->include.size(), frame);
+      }
+    }
+    else if (!want_gameplay && m_gameplay_mode)
+    {
+      Cow::SetTrackedRegions(this, {});
+      for (Slot& s : m_slots)
+      {
+        s.frame = -1;
+        s.cow_id = 0;
+        s.gameplay_only = false;
+      }
+      m_next = 0;
+      m_gameplay_mode = false;
+      NOTICE_LOG_FMT(ROLLBACK, "Rollback: left gameplay-only CoW mode at frame {}", frame);
+    }
+  }
+
   // Re-saving a frame after a rewind reuses its slot; otherwise take the next one.
   Slot* slot = Find(frame);
   if (!slot)
@@ -350,8 +432,45 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   }
   m_last = static_cast<std::size_t>(slot - m_slots.data());
   Forget(slot);
-  bool armed_now;
-  const bool cow = UseCow(system, &armed_now);
+  slot->gameplay_only = false;
+
+  const auto ms = [](auto from, auto to) {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+  };
+
+  if (m_gameplay_mode)
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& ppc = system.GetPPCState();
+    std::memcpy(slot->cpu_regs.gpr, ppc.gpr, sizeof(ppc.gpr));
+    std::memcpy(slot->cpu_regs.ps, ppc.ps, sizeof(ppc.ps));
+    slot->cpu_regs.cr = ppc.cr;
+    slot->cpu_regs.fpscr = ppc.fpscr.Hex;
+    slot->cpu_regs.xer_ca = ppc.xer_ca;
+    slot->cpu_regs.xer_so_ov = ppc.xer_so_ov;
+    slot->cpu_regs.xer_stringctrl = ppc.xer_stringctrl;
+    for (std::size_t i = 0; i < kGameplaySPRs.size(); ++i)
+      slot->cpu_regs.spr[i] = ppc.spr[kGameplaySPRs[i]];
+    slot->cpu_regs.pc = ppc.pc;
+    slot->cpu_regs.npc = ppc.npc;
+    slot->state_size = 0;
+    slot->gameplay_only = true;
+    const auto t1 = std::chrono::steady_clock::now();
+
+    slot->cow_id = Cow::Snapshot();
+    if (slot->cow_id != 0)
+    {
+      if (Diag::SnapTime())
+        Diag::AddCowSave(ms(t0, t1), ms(t1, std::chrono::steady_clock::now()));
+      slot->frame = frame;
+      slot->jit_generation = JitInterface::CodeGeneration();
+      return armed_now;
+    }
+    // Fall through to full save if CoW stopped unexpectedly.
+    m_gameplay_mode = false;
+    slot->gameplay_only = false;
+  }
+
   const auto buffers = [slot] {
     return std::tuple{slot->state.data(), slot->mem1.capacity(), slot->mem2.capacity()};
   };
@@ -367,9 +486,6 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     VideoCommon_SetStreamSnapshotSlot(nullptr);
   }
   const auto t1 = std::chrono::steady_clock::now();
-  const auto ms = [](auto from, auto to) {
-    return std::chrono::duration<double, std::milli>(to - from).count();
-  };
 
   auto& memory = system.GetMemory();
   // Copy-on-write: write-protect RAM again and open this snapshot's undo log. A 0 id means
@@ -420,7 +536,7 @@ bool SnapshotRing::Load(Core::System& system, s64 frame)
 bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
 {
   Slot* slot = Find(frame);
-  if (!slot || slot->state_size == 0)
+  if (!slot || (!slot->gameplay_only && slot->state_size == 0))
   {
     ERROR_LOG_FMT(CORE, "Rollback: no snapshot for frame {}", frame);
     return false;
@@ -450,7 +566,8 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
                 changed_blocks.push_back(block);
             },
             [&] {
-              std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
+              if (!slot->gameplay_only)
+                std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
             }))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
@@ -496,27 +613,48 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   }
   const std::size_t blocks_dropped = blocks_before - jit.GetBlockCount();
 
-  bool ok;
+  if (slot->gameplay_only)
   {
-    SnapshotScope scope;
-    VideoCommon_SetSnapshotRedisplays(redisplay);
-    // A keyframe or machine image is a full state even in next-gen dual core.
-    VideoCommon_SetStreamSnapshotSlot(slot->stream ? slot : nullptr);
-    ok = State::LoadFromBufferForRollback(
-        system, std::span<u8>(slot->state.data(), slot->state_size));
-    VideoCommon_SetStreamSnapshotSlot(nullptr);
-    VideoCommon_SetSnapshotRedisplays(false);
+    auto& ppc = system.GetPPCState();
+    std::memcpy(ppc.gpr, slot->cpu_regs.gpr, sizeof(ppc.gpr));
+    std::memcpy(ppc.ps, slot->cpu_regs.ps, sizeof(ppc.ps));
+    ppc.cr = slot->cpu_regs.cr;
+    const bool rounding_changed = ppc.fpscr.Hex != slot->cpu_regs.fpscr;
+    ppc.fpscr.Hex = slot->cpu_regs.fpscr;
+    if (rounding_changed)
+      PowerPC::RoundingModeUpdated(ppc);
+    ppc.xer_ca = slot->cpu_regs.xer_ca;
+    ppc.xer_so_ov = slot->cpu_regs.xer_so_ov;
+    ppc.xer_stringctrl = slot->cpu_regs.xer_stringctrl;
+    for (std::size_t i = 0; i < kGameplaySPRs.size(); ++i)
+      ppc.spr[kGameplaySPRs[i]] = slot->cpu_regs.spr[i];
+    ppc.pc = slot->cpu_regs.pc;
+    ppc.npc = slot->cpu_regs.npc;
   }
-  if (!ok)
+  else
   {
-    ERROR_LOG_FMT(CORE, "Rollback: snapshot for frame {} did not load", frame);
-    return false;
-  }
-  // The NAND journal must have undone every change since this snapshot.
-  if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system); nand && nand->TakeJournalError())
-  {
-    ERROR_LOG_FMT(CORE, "Rollback: the NAND could not be restored to frame {}", frame);
-    return false;
+    bool ok;
+    {
+      SnapshotScope scope;
+      VideoCommon_SetSnapshotRedisplays(redisplay);
+      // A keyframe or machine image is a full state even in next-gen dual core.
+      VideoCommon_SetStreamSnapshotSlot(slot->stream ? slot : nullptr);
+      ok = State::LoadFromBufferForRollback(
+          system, std::span<u8>(slot->state.data(), slot->state_size));
+      VideoCommon_SetStreamSnapshotSlot(nullptr);
+      VideoCommon_SetSnapshotRedisplays(false);
+    }
+    if (!ok)
+    {
+      ERROR_LOG_FMT(CORE, "Rollback: snapshot for frame {} did not load", frame);
+      return false;
+    }
+    // The NAND journal must have undone every change since this snapshot.
+    if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system); nand && nand->TakeJournalError())
+    {
+      ERROR_LOG_FMT(CORE, "Rollback: the NAND could not be restored to frame {}", frame);
+      return false;
+    }
   }
 
   // The JIT now matches this snapshot as a fresh save would see it: what it dropped above is
@@ -843,6 +981,13 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
 
   Harness::OnFrameBoundary(guard);
+
+  if (auto& trace = GameplayTrace(); trace.path && *trace.path && !IsResimulating() &&
+                                     IsInMeleeGameplay(guard.GetSystem(), 1))
+  {
+    trace.rows.emplace_back(CurrentMeleeGameFrame(guard.GetSystem()),
+                            GameplayStateHash(guard.GetSystem()));
+  }
 
   // Compute the input gate's masks for the next frame from current RAM, after any snapshot load,
   // on every pass. Must precede the relatch below. See ORCA.md, "Input gate".

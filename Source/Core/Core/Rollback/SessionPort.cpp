@@ -146,7 +146,11 @@ bool RingPort::Load(int frame)
   // Loading re-anchors the throttle. Keep the current reference so the time the rollback takes is
   // made up afterwards.
   if (!m_resimulating && !m_reference_before_load)
-    m_reference_before_load = m_system.GetCoreTiming().GetThrottleReference();
+  {
+    auto& timing = m_system.GetCoreTiming();
+    m_reference_before_load = timing.GetThrottleReference();
+    m_ticks_before_load = static_cast<s64>(timing.GetTicks());
+  }
   m_saved_since_run = -1;
   const auto start = std::chrono::steady_clock::now();
   if (m_system.IsDualCoreMode() && !m_system.GetFifo().DualCoreNG())
@@ -216,7 +220,13 @@ void RingPort::SetResimulating(bool resimulating)
   Rollback::SetResimulating(resimulating || m_catching_up);
   if (!resimulating && m_reference_before_load)
   {
-    m_system.GetCoreTiming().SetThrottleReference(*m_reference_before_load);
+    auto& timing = m_system.GetCoreTiming();
+    auto ref = *m_reference_before_load;
+    // Gameplay-only loads do not rewind CoreTiming's tick counter, so advance the reference cycle
+    // by the ticks elapsed during re-runs (0 for full-machine loads) to keep wall pacing locked
+    // at 59.94 fps instead of sleeping away the re-run frames.
+    ref.first += static_cast<s64>(timing.GetTicks()) - m_ticks_before_load;
+    timing.SetThrottleReference(ref);
     m_reference_before_load.reset();
   }
 }

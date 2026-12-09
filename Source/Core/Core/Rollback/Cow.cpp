@@ -4,8 +4,9 @@
 #include "Core/Rollback/Cow.h"
 
 #include <algorithm>
-#include <chrono>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include <xxh3.h>
 
@@ -219,6 +221,15 @@ struct Tracker
   // During a restore: per page, 1 + its index in diffs while it has shadow changes left to undo,
   // else 0.
   std::vector<u32> diff_slot;
+  // Gameplay-only region filter (SetTrackedRegions): when region_filtered is true, only pages
+  // with page_tracked[p] == 1 are write-protected, faulted, shadowed, or restored, and only
+  // granules in page_granules[p] (and byte masks in partial_byte_masks) are diffed/restored.
+  bool region_filtered = false;
+  std::vector<u8> page_tracked;
+  std::vector<u8> page_full_granules;
+  std::vector<u8> page_partial;
+  std::vector<UndoLog::Granules> page_granules;
+  std::unordered_map<u64, u64> partial_byte_masks;
   Counters counters;
   // Ids stay unique across arms, so a stale id never names another ring's snapshot.
   u64 next_id = 1;
@@ -324,12 +335,36 @@ bool BuildViews(const Tracker& t, const std::vector<View>& views, std::vector<Vi
   return true;
 }
 
-// Makes every page read-only in every view.
+// Makes every tracked page read-only in every view. Untracked pages stay writable.
 bool ProtectAll(Tracker& t)
 {
   bool ok = true;
-  for (const ViewInfo& view : t.views)
-    ok &= Protect(view.base, static_cast<std::size_t>(view.end - view.base), false);
+  if (!t.region_filtered)
+  {
+    for (const ViewInfo& view : t.views)
+      ok &= Protect(view.base, static_cast<std::size_t>(view.end - view.base), false);
+  }
+  else
+  {
+    for (const ViewInfo& view : t.views)
+    {
+      const std::size_t view_pages = static_cast<std::size_t>(view.end - view.base) / t.page_size;
+      ok &= Protect(view.base, static_cast<std::size_t>(view.end - view.base), true);
+      std::size_t i = 0;
+      while (i < view_pages)
+      {
+        if (!t.page_tracked[view.first_page + i])
+        {
+          ++i;
+          continue;
+        }
+        const std::size_t first = i;
+        while (i < view_pages && t.page_tracked[view.first_page + i])
+          ++i;
+        ok &= Protect(view.base + first * t.page_size, (i - first) * t.page_size, false);
+      }
+    }
+  }
   std::fill(t.open_in.begin(), t.open_in.end(), 0);
   t.open_pages.clear();
   return ok;
@@ -436,19 +471,49 @@ void DropShadows(Tracker& t)
   }
 }
 
+u64 PartialMaskOf(const Tracker& t, std::size_t page, std::size_t g)
+{
+  if (!t.region_filtered || !t.page_partial[page])
+    return ~u64{0};
+  const auto it = t.partial_byte_masks.find((static_cast<u64>(page) << 8) | static_cast<u64>(g));
+  return it == t.partial_byte_masks.end() ? ~u64{0} : it->second;
+}
+
+bool GranuleDiffersMasked(const u8* a, const u8* b, std::size_t granule, u64 mask)
+{
+  if (mask == ~u64{0})
+    return std::memcmp(a, b, granule) != 0;
+  for (u64 m = mask; m != 0; m &= m - 1)
+  {
+    const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
+    if (a[idx] != b[idx])
+      return true;
+  }
+  return false;
+}
+
 // The granules where a shadowed page's live bytes differ from its shadow. Reads only.
 UndoLog::Granules DiffShadow(const Tracker& t, u32 page, std::size_t granule, std::size_t count)
 {
   UndoLog::Granules diff;
   const u8* const shadow = t.shadow[page];
   const u8* const live = AliasOf(t, page);
-  if (std::memcmp(live, shadow, t.page_size) == 0)
-    return diff;
-  for (std::size_t g = 0; g < count; ++g)
+  if (!t.region_filtered || t.page_full_granules[page])
   {
-    if (std::memcmp(live + g * granule, shadow + g * granule, granule) != 0)
-      diff.Add(g);
+    if (std::memcmp(live, shadow, t.page_size) == 0)
+      return diff;
+    for (std::size_t g = 0; g < count; ++g)
+    {
+      if (std::memcmp(live + g * granule, shadow + g * granule, granule) != 0)
+        diff.Add(g);
+    }
+    return diff;
   }
+  t.page_granules[page].ForEach([&](std::size_t g) {
+    const u64 mask = PartialMaskOf(t, page, g);
+    if (GranuleDiffersMasked(live + g * granule, shadow + g * granule, granule, mask))
+      diff.Add(g);
+  });
   return diff;
 }
 
@@ -601,6 +666,8 @@ void PagesAt(const Tracker& t, u64 id, std::size_t first, std::size_t end,
 // it was already writable there, meaning the fault was not caused by our protection.
 bool OpenPage(Tracker& t, std::size_t v, std::size_t page)
 {
+  if (t.region_filtered && !t.page_tracked[page])
+    return false;
   const u64 bit = u64{1} << v;
   if (t.open_in[page] & bit)
     return false;
@@ -643,6 +710,12 @@ void ResetLocked(Tracker& t)
   t.shadow.clear();
   t.changed.clear();
   t.diff_slot.clear();
+  t.region_filtered = false;
+  t.page_tracked.clear();
+  t.page_full_granules.clear();
+  t.page_partial.clear();
+  t.page_granules.clear();
+  t.partial_byte_masks.clear();
   t.shadow_free.clear();
   t.shadow_blocks.clear();
   t.log.reset();
@@ -748,6 +821,130 @@ bool IsArmedFor(const void* owner)
   return t.owner && t.owner == owner;
 }
 
+bool HasTrackedRegions()
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  return t.owner && t.region_filtered;
+}
+
+bool SetTrackedRegions(const void* owner, const std::vector<PhysRange>& include)
+{
+  static_assert(UndoLog::GRANULE == 64, "Partial byte mask assumes 64-byte granules");
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  if (!t.owner || t.owner != owner || !t.log)
+    return false;
+
+  // Drop existing snapshots and shadows before changing the protection mask.
+  UnprotectAll(t);
+  DropShadows(t);
+  const std::size_t pages = t.log->PageCount();
+  t.next_id = t.log->NextId();
+  t.log = std::make_unique<UndoLog>(t.page_size, pages, t.next_id);
+  t.log->Reserve(RESERVE_PAGES);
+  t.open_in.assign(pages, 0);
+  t.open_pages.clear();
+  t.heat.assign(pages, 0);
+  t.fault_recorded.assign(pages, 0);
+  t.changed.assign(pages, 0);
+  t.diff_slot.assign(pages, 0);
+
+  t.page_tracked.clear();
+  t.page_full_granules.clear();
+  t.page_partial.clear();
+  t.page_granules.clear();
+  t.partial_byte_masks.clear();
+
+  if (include.empty())
+  {
+    t.region_filtered = false;
+    return ProtectAll(t);
+  }
+
+  const std::size_t granule = std::min(UndoLog::GRANULE, t.page_size);
+  const UndoLog::Granules all_granules = t.log->AllGranules();
+  t.page_tracked.assign(pages, 0);
+  t.page_full_granules.assign(pages, 0);
+  t.page_partial.assign(pages, 0);
+  t.page_granules.assign(pages, UndoLog::Granules{});
+
+  u64 total_bytes = 0;
+  for (std::size_t a = 0; a < t.areas.size(); ++a)
+  {
+    const u32 area_start = t.areas[a].physical_address;
+    const u32 area_end = area_start + t.areas[a].size;
+    const std::size_t first_page = t.area_first_page[a];
+    for (const PhysRange& r : include)
+    {
+      const u32 s = std::max(r.phys_start, area_start);
+      const u32 e = std::min(r.phys_end, area_end);
+      if (s >= e)
+        continue;
+      total_bytes += e - s;
+      u32 cur = s;
+      while (cur < e)
+      {
+        const u32 off = cur - area_start;
+        const std::size_t page = first_page + off / t.page_size;
+        const std::size_t in_page = off % t.page_size;
+        const std::size_t g = in_page / granule;
+        const std::size_t lo = in_page % granule;
+        const std::size_t step = std::min<std::size_t>(e - cur, granule - lo);
+        const std::size_t hi = lo + step;
+
+        t.page_tracked[page] = 1;
+        t.page_granules[page].Add(g);
+
+        const u64 key = (static_cast<u64>(page) << 8) | static_cast<u64>(g);
+        if (lo == 0 && hi == granule)
+        {
+          t.partial_byte_masks.erase(key);
+        }
+        else
+        {
+          const u64 bits = (step == 64) ? ~u64{0} : (((u64{1} << step) - 1) << lo);
+          auto it = t.partial_byte_masks.find(key);
+          if (it == t.partial_byte_masks.end())
+            t.partial_byte_masks.emplace(key, bits);
+          else
+          {
+            it->second |= bits;
+            if (it->second == ~u64{0})
+              t.partial_byte_masks.erase(it);
+          }
+        }
+        cur += static_cast<u32>(step);
+      }
+    }
+  }
+
+  for (const auto& [key, mask] : t.partial_byte_masks)
+  {
+    const std::size_t page = static_cast<std::size_t>(key >> 8);
+    t.page_partial[page] = 1;
+  }
+
+  std::size_t tracked_pages = 0;
+  for (std::size_t p = 0; p < pages; ++p)
+  {
+    if (!t.page_tracked[p])
+      continue;
+    ++tracked_pages;
+    if (!t.page_partial[p] && t.page_granules[p] == all_granules)
+      t.page_full_granules[p] = 1;
+  }
+
+  t.region_filtered = true;
+  const bool ok = ProtectAll(t);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Rollback COW: gameplay-only mask active — {} of {} pages tracked ({:.2f} MiB, "
+                 "{} partial granules)",
+                 tracked_pages, pages, static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+                 t.partial_byte_masks.size());
+  return ok;
+}
+
 u64 Snapshot()
 {
   Tracker& t = T();
@@ -796,27 +993,63 @@ bool Restore(u64 id, const ChangedBlock& changed, const std::function<void()>& a
     if (t.diffs[i].Any())
       t.diff_slot[page] = static_cast<u32>(i + 1);
   }
+  const auto restore_granule = [&](std::size_t page, std::size_t g, u8* live, u8* shadow,
+                                   const u8* src, u32 physical) {
+    const std::size_t offset = g * granule;
+    const u64 mask = PartialMaskOf(t, page, g);
+    if (mask == ~u64{0})
+    {
+      if (std::memcmp(live + offset, src + offset, granule) != 0)
+      {
+        changed(physical + static_cast<u32>(offset), static_cast<u32>(granule), live + offset,
+                src + offset);
+        std::memcpy(live + offset, src + offset, granule);
+      }
+      if (shadow && shadow != src)
+        std::memcpy(shadow + offset, src + offset, granule);
+      return;
+    }
+    alignas(64) u8 merged[UndoLog::GRANULE];
+    std::memcpy(merged, live + offset, granule);
+    bool differed = false;
+    for (u64 m = mask; m != 0; m &= m - 1)
+    {
+      const unsigned b = static_cast<unsigned>(std::countr_zero(m));
+      if (merged[b] != src[offset + b])
+      {
+        merged[b] = src[offset + b];
+        differed = true;
+      }
+      if (shadow && shadow != src)
+        shadow[offset + b] = src[offset + b];
+    }
+    if (differed)
+    {
+      changed(physical + static_cast<u32>(offset), static_cast<u32>(granule), live + offset,
+              merged);
+      std::memcpy(live + offset, merged, granule);
+    }
+  };
   // Logged granules take the oldest log's bytes from `id` on; shadows take them too, so each
   // shadow equals live RAM afterwards. A page can come once per log, but with disjoint granules:
   // each granule comes once, from the oldest log holding it, so `changed` reports it once.
   t.log->ForEachPreImage(id, [&](std::size_t page, const u8* pre_image,
                                  const UndoLog::Granules& granules) {
+    if (t.region_filtered && !t.page_tracked[page])
+      return;
+    UndoLog::Granules active = granules;
+    if (t.region_filtered)
+    {
+      active.Intersect(t.page_granules[page]);
+      if (!active.Any())
+        return;
+    }
     u8* const live = AliasOf(t, page);
     u8* const shadow = t.shadow[page];
     const u32 physical = PhysicalOf(t, page);
-    granules.ForEach([&](std::size_t g) {
-      const std::size_t offset = g * granule;
-      if (std::memcmp(live + offset, pre_image + offset, granule) != 0)
-      {
-        changed(physical + static_cast<u32>(offset), static_cast<u32>(granule), live + offset,
-                pre_image + offset);
-        std::memcpy(live + offset, pre_image + offset, granule);
-      }
-      if (shadow)
-        std::memcpy(shadow + offset, pre_image + offset, granule);
-    });
+    active.ForEach([&](std::size_t g) { restore_granule(page, g, live, shadow, pre_image, physical); });
     if (const u32 slot = t.diff_slot[page])
-      t.diffs[slot - 1].Remove(granules);
+      t.diffs[slot - 1].Remove(active);
   });
   // The rest of the moved granules go back to their shadow bytes.
   for (std::size_t i = 0; i < t.open_pages.size(); ++i)
@@ -826,14 +1059,10 @@ bool Restore(u64 id, const ChangedBlock& changed, const std::function<void()>& a
       continue;
     t.diff_slot[page] = 0;
     u8* const live = AliasOf(t, page);
-    const u8* const shadow = t.shadow[page];
+    u8* const shadow = t.shadow[page];
     const u32 physical = PhysicalOf(t, page);
-    t.diffs[i].ForEach([&](std::size_t g) {
-      const std::size_t offset = g * granule;
-      changed(physical + static_cast<u32>(offset), static_cast<u32>(granule), live + offset,
-              shadow + offset);
-      std::memcpy(live + offset, shadow + offset, granule);
-    });
+    t.diffs[i].ForEach(
+        [&](std::size_t g) { restore_granule(page, g, live, shadow, shadow, physical); });
   }
   t.log->RewindTo(id);
   // `id`'s log is now empty: save the hot pages into it and re-protect the rest.
@@ -1126,6 +1355,8 @@ bool AlreadyOpen(Tracker& t, const u8* start, std::size_t size)
     const std::size_t last = static_cast<std::size_t>(end - 1 - view.base) / t.page_size;
     for (std::size_t page = first; page <= last; ++page)
     {
+      if (t.region_filtered && !t.page_tracked[view.first_page + page])
+        continue;
       const u64 open =
           std::atomic_ref(t.open_in[view.first_page + page]).load(std::memory_order_acquire);
       if (!(open & (u64{1} << v)))

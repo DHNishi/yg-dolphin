@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Core/Rollback/GameplayRegions.h"
 
 namespace Core
 {
@@ -68,6 +69,11 @@ bool ArmForSystem(Core::System& system, const void* owner);
 // Stops tracking if `owner` holds it: RAM is writable again and every log is dropped.
 void Disarm(const void* owner);
 bool IsArmedFor(const void* owner);
+// Restricts CoW protection, diffing, and restoration to byte-exact physical intervals in `include`.
+// Untracked pages remain permanently writable and never fault or enter undo logs. Passing an empty
+// vector restores full-RAM tracking. Drops existing logs/shadows.
+bool SetTrackedRegions(const void* owner, const std::vector<PhysRange>& include);
+bool HasTrackedRegions();
 
 // Takes a snapshot and opens an empty undo log for it. Returns its id (never 0).
 u64 Snapshot();

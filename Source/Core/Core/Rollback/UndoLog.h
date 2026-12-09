@@ -60,6 +60,11 @@ public:
       for (std::size_t i = 0; i < words.size(); ++i)
         words[i] &= ~o.words[i];
     }
+    void Intersect(const Granules& o)
+    {
+      for (std::size_t i = 0; i < words.size(); ++i)
+        words[i] &= o.words[i];
+    }
     bool Any() const
     {
       for (const u64 w : words)

@@ -19,6 +19,8 @@
 
 #include "Common/Buffer.h"
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/ConditionRegister.h"
+#include "Core/PowerPC/PowerPC.h"
 #include "InputCommon/GCPadStatus.h"
 
 class JitInterface;
@@ -166,6 +168,22 @@ private:
     // JitInterface::CodeGeneration() when saved (or last loaded); 0 when unknown (an image from
     // elsewhere), which never matches.
     u64 jit_generation = 0;
+    // Gameplay-only CoW snapshot: only gameplay-tracked RAM (via cow_id) and main-thread CPU
+    // registers.
+    bool gameplay_only = false;
+    struct CpuRegs
+    {
+      u32 gpr[32]{};
+      PowerPC::PairedSingle ps[32]{};
+      PowerPC::ConditionRegister cr{};
+      u32 fpscr = 0;
+      u8 xer_ca = 0;
+      u8 xer_so_ov = 0;
+      u16 xer_stringctrl = 0;
+      u32 spr[18]{};
+      u32 pc = 0;
+      u32 npc = 0;
+    } cpu_regs{};
   };
 
   Slot* Find(s64 frame);
@@ -179,6 +197,7 @@ private:
   std::size_t m_next = 0;
   std::size_t m_last = 0;
   std::optional<bool> m_cow;
+  bool m_gameplay_mode = false;
   // The worker checksum in flight (RamChecksumAsync): its snapshot and frame (0, -1: none).
   u64 m_checksum_cow_id = 0;
   s64 m_checksum_frame = -1;

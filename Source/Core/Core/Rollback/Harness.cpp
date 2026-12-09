@@ -773,6 +773,9 @@ void SyncTest(Core::System& system)
 
 // ---- Bench ----
 
+std::optional<std::pair<s64, TimePoint>> s_bench_ref;
+s64 s_bench_load_ticks = 0;
+
 void Bench(Core::System& system, bool first_pass)
 {
   using clock = std::chrono::steady_clock;
@@ -800,6 +803,13 @@ void Bench(Core::System& system, bool first_pass)
     // Rewind once per 60 new frames; the re-run reaches this frame again without rewinding.
     if (first_pass && s_frame % 60 == 0 && ring.Has(s_frame - s_bench_k))
     {
+      if (Diag::KeepThrottle() && !s_bench_ref)
+      {
+        auto& timing = system.GetCoreTiming();
+        s_bench_ref = timing.GetThrottleReference();
+        s_bench_load_ticks = static_cast<s64>(timing.GetTicks());
+        Core::SetIsThrottlerTempDisabled(true);
+      }
       t0 = clock::now();
       if (ring.Load(system, s_frame - s_bench_k))
       {
@@ -1601,7 +1611,20 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
   // The next frame is a re-run if it has run before. Sessions decide this themselves.
   if (!s_loopback && !RingPort::Active())
-    SetResimulating(s_frame <= s_max_frame && !s_render_reruns);
+  {
+    const bool resim = s_frame <= s_max_frame && !s_render_reruns;
+    SetResimulating(resim);
+    if (!resim && s_bench_ref)
+    {
+      auto& timing = system.GetCoreTiming();
+      auto ref = *s_bench_ref;
+      ref.first += static_cast<s64>(timing.GetTicks()) - s_bench_load_ticks;
+      timing.SetThrottleReference(ref);
+      s_bench_ref.reset();
+      if (Diag::KeepThrottle())
+        Core::SetIsThrottlerTempDisabled(false);
+    }
+  }
 
   // Skip the line if a session rolled back here and replaced the state and pads.
   record_here = record_here && s_frame == frame_here + 1;

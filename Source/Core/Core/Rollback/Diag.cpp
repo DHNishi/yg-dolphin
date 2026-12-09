@@ -30,6 +30,7 @@
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Cow.h"
+#include "Core/Rollback/GameplayRegions.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
@@ -229,6 +230,7 @@ void OnFirstPassBoundary(Core::System& system, int frame)
 
 void LogSummary()
 {
+  Rollback::FlushGameplayTrace();
   if (!s_frames.ms.empty())
   {
     const auto& v = s_frames.ms;
